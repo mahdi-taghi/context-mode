@@ -5,7 +5,7 @@ import { describe, test, before, after } from "node:test";
 import { CONC } from "./_lib/concurrency.mjs";
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, rmSync, realpathSync, readdirSync, existsSync, chmodSync } from "node:fs";
+import { mkdtempSync, mkdirSync, rmSync, realpathSync, readdirSync, existsSync, chmodSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { writeFileSync } from "node:fs";
@@ -637,6 +637,93 @@ describe("ADR-0007 call shape on every host", () => {
       const { r } = await ccCall(client, "ctx_index", { path: p }, [repo]);
       assert.equal(r.isError, true, p + ": " + r.content[0].text);
       assert.ok(oneLine(r.content[0].text), r.content[0].text);
+    }
+    await client.close();
+  });
+
+  function ccShortScratch(t) {
+    const tmpRoot = outsideDir(t, "loose.md", "# Outside\n");
+    const sid = "79db8f7e-537a-4034-9927-45d9729bba13";
+    const pad = (shortId) => {
+      const path = join(tmpRoot, `claude-${process.getuid()}`, "s", shortId, "scratchpad");
+      mkdirSync(path, { recursive: true, mode: 0o700 });
+      writeFileSync(join(path, "notes.txt"), "r1491-marker\n");
+      return path;
+    };
+    const env = {
+      CLAUDE_CODE_TMPDIR: tmpRoot, CLAUDE_CODE_SESSION_ID: sid,
+      [C.DATA_DIR_ENV]: join(tmpRoot, "data"),
+    };
+    function hook(scratchpad, event = "SessionStart") {
+      const payload = {
+        session_id: sid, cwd: repo, transcript_path: join(tmpRoot, "transcript.jsonl"), hook_event_name: event,
+        ...(event === "SessionStart" ? { source: "startup" } : { prompt: "Read the notes." }),
+        scratchpad_dir: scratchpad,
+      };
+      const result = spawnSync(process.execPath, [join(bundleDir, "hook.mjs"), "--agent", "claude-code"], {
+        cwd: repo, env: { HOME: root, USERPROFILE: root, CLAUDE_PROJECT_DIR: repo, PATH: process.env.PATH ?? "", ...env },
+        encoding: "utf8", input: JSON.stringify(payload),
+      });
+      assert.equal(result.status, 0, result.stderr);
+      assert.equal(result.stderr, "", result.stderr);
+    }
+    return { tmpRoot, env, hook, current: pad("111111111111"), other: pad("222222222222") };
+  }
+
+  test("#1491 claude-code: the hook grants the current session's short scratchpad to MCP", posixOnly, async (t) => {
+    const s = ccShortScratch(t);
+    const client = await ccClient(t, s.env);
+    const file = join(s.current, "notes.txt");
+    const code = 'wc -c "$CTX_FILE"';
+    const execute = () => ccCall(client, "ctx_execute", { language: "shell", code, file }, [repo]);
+    const denied = await execute();
+    assert.equal(denied.r.isError, true, denied.r.content[0].text);
+    assert.match(denied.r.content[0].text, /outside the project/);
+
+    s.hook(s.current);
+    const { r, round } = await execute();
+    assert.notEqual(r.isError, true, r.content[0].text);
+    assert.match(r.content[0].text, /^\s*13(?:\s|$)/m);
+    assert.equal(round, 1, "the current scratchpad needs no roots round trip");
+    const indexed = await ccCall(client, "ctx_index", { path: file }, [repo]);
+    assert.notEqual(indexed.r.isError, true, indexed.r.content[0].text);
+    assert.equal(indexed.round, 1);
+    await client.close();
+  });
+
+  test("#1491 claude-code: a short scratchpad grant is scoped to its session and ends when the host stops reporting it", posixOnly, async (t) => {
+    const s = ccShortScratch(t);
+    s.hook(s.current, "UserPromptSubmit");
+    const client = await ccClient(t, s.env);
+    const other = await ccClient(t, { ...s.env, CLAUDE_CODE_SESSION_ID: "f9375f3d-b8fa-405a-947a-3158efb807be" });
+    const current = join(s.current, "notes.txt");
+    const index = (c, path) => ccCall(c, "ctx_index", { path }, [repo]);
+    const granted = await index(client, current);
+    assert.notEqual(granted.r.isError, true, granted.r.content[0].text);
+    for (const [c, path] of [[client, join(s.other, "notes.txt")], [client, join(s.tmpRoot, "loose.md")], [other, current]]) {
+      const denied = await index(c, path);
+      assert.equal(denied.r.isError, true, denied.r.content[0].text);
+      assert.match(denied.r.content[0].text, /outside the project/);
+    }
+    s.hook(undefined, "UserPromptSubmit");
+    const revoked = await index(client, current);
+    assert.equal(revoked.r.isError, true, revoked.r.content[0].text);
+    assert.match(revoked.r.content[0].text, /outside the project/);
+    await other.close();
+    await client.close();
+  });
+
+  test("#1491 claude-code: a reported short scratchpad must be a real folder under the host's temp directory", posixOnly, async (t) => {
+    const s = ccShortScratch(t);
+    const linkedPad = join(s.tmpRoot, `claude-${process.getuid()}`, "s", "333333333333", "scratchpad");
+    mkdirSync(join(linkedPad, ".."));
+    symlinkSync(s.current, linkedPad, "dir");
+    const client = await ccClient(t, s.env);
+    for (const [dir, path] of [[s.tmpRoot, join(s.tmpRoot, "loose.md")], [linkedPad, join(linkedPad, "notes.txt")]]) {
+      s.hook(dir);
+      const { r } = await ccCall(client, "ctx_index", { path }, [repo]);
+      assert.equal(r.isError, true, r.content[0].text);
+      assert.match(r.content[0].text, /outside the project/);
     }
     await client.close();
   });

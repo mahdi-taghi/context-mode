@@ -3,7 +3,7 @@
 // D-M1-11, D-M1-T10-1); adapters (M3) and the tool modules (M2-M5) come with their own milestones.
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, realpathSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CLIENT_CAPABILITIES_META_KEY, McpServer, inputRequired, inputResponse, type ServerContext, type StandardSchemaWithJSON } from "@modelcontextprotocol/server";
 import { serveStdio, type StdioServerHandle } from "@modelcontextprotocol/server/stdio";
@@ -20,6 +20,7 @@ import { resolveConfigDir } from "../core/project/config-dir.ts";
 import { resolveProject, resolveProjectFrom } from "../core/project/resolve.ts";
 import { unsupportedHostOf } from "../core/ops/unsupported-host.ts";
 import { cleanupProject, sweepDeadProjects } from "../core/store/cleanup.ts";
+import { readClaudeScratchpad } from "../core/store/claude-scratchpad.ts";
 import { closeDb, openDb } from "../core/store/db.ts";
 import { removeOwnerPid, writeOwnerPid } from "../core/store/owners.ts";
 import { z } from "zod/v4";
@@ -172,11 +173,17 @@ const CC_USER_DIR_PREFIX = "claude-";
 const CC_SCRATCHPAD_DIR = "scratchpad";
 const scratchpads = new Map<string, string>();
 
-function scratchpadOf(meta: Record<string, unknown> | undefined, env: NodeJS.ProcessEnv): string | undefined {
-  const uid = process.getuid?.();
+function ccSessionId(meta: Record<string, unknown> | undefined, env: NodeJS.ProcessEnv): string | undefined {
   const envKey = HOST_SESSION_ENV[CC_AGENT];
-  const sid = metaString(meta, CC_SESSION_META) ?? (envKey === undefined ? undefined : env[envKey]);
+  return metaString(meta, CC_SESSION_META) ?? (envKey === undefined ? undefined : env[envKey]);
+}
+
+function scratchpadOf(meta: Record<string, unknown> | undefined, env: NodeJS.ProcessEnv, project: ProjectContext): string | undefined {
+  const uid = process.getuid?.();
+  const sid = ccSessionId(meta, env);
   if (uid === undefined || sid === undefined || sid === "" || sid === "." || sid === ".." || sid.includes("/")) return undefined;
+  const reported = shortScratchpadOf(readClaudeScratchpad(project, sid), env);
+  if (reported !== undefined) return reported;
   const userDir = join(env[CC_TMP_ENV] || CC_TMP_DEFAULT, CC_USER_DIR_PREFIX + uid);
   const key = userDir + "\0" + sid;
   const hit = scratchpads.get(key);
@@ -200,6 +207,22 @@ function ownDir(p: string, uid: number): boolean {
   } catch {
     return false;
   }
+}
+
+// #1491: a short ID is independent of the session UUID. Only accept the short path supplied by this session's hook.
+// Check the exact layout and every component below the configured temp root before granting it.
+function shortScratchpadOf(path: string | null, env: NodeJS.ProcessEnv): string | undefined {
+  const uid = process.getuid?.();
+  if (uid === undefined || path === null || !isAbsolute(path)) return undefined;
+  const dir = resolve(path);
+  const sessionDir = dirname(dir);
+  const shortRoot = dirname(sessionDir);
+  const userDir = dirname(shortRoot);
+  if (basename(dir) !== CC_SCRATCHPAD_DIR || !/^[0-9]{12}$/.test(basename(sessionDir)) || basename(shortRoot) !== "s") return undefined;
+  const tmp = env[CC_TMP_ENV] || (process.platform === "linux" ? env.TMPDIR : undefined) || CC_TMP_DEFAULT;
+  const userName = CC_USER_DIR_PREFIX + uid;
+  if (userDir !== resolve(tmp, userName) && userDir !== join(realOrSame(tmp), userName)) return undefined;
+  return [userDir, shortRoot, sessionDir, dir].every((part) => ownDir(part, uid)) ? dir : undefined;
 }
 
 // The SDK types the 2026-07-28 envelope as {}; the client capabilities ride in it under CLIENT_CAPABILITIES_META_KEY.
@@ -334,7 +357,7 @@ export async function startServer(argv: string[], env: NodeJS.ProcessEnv): Promi
       let hostRoots: readonly string[] | undefined;
       const hostRootsOf = (): readonly string[] | undefined => {
         if (hostRoots === undefined) {
-          const scratchpad = agent === CC_AGENT ? scratchpadOf(meta, env) : undefined;
+          const scratchpad = agent === CC_AGENT ? scratchpadOf(meta, env, projectOf()) : undefined;
           hostRoots = scratchpad === undefined ? granted : [...granted, scratchpad];
         }
         return hostRoots.length === 0 ? undefined : hostRoots;

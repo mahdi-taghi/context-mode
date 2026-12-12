@@ -2407,7 +2407,7 @@ describe("PRD-v2 section 10: hook entry argv and stdin handling (GP7)", () => {
     const release = await holdWriteLock(projectDb());
     let r;
     try {
-      r = timedRun(JSON.stringify({ ...warm, prompt: "written under the lock" }));
+      r = timedRun(JSON.stringify({ ...warm, prompt: "written under the lock", scratchpad_dir: join(root, "reported-scratchpad") }));
     } finally {
       await release();
     }

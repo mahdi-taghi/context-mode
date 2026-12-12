@@ -15,6 +15,7 @@ export interface CanonicalHookEvent {
   agentType?: string;      // selects tool-set row only
   agentTools?: string[];   // in-process hosts (OpenCode 2): the agent's tool set read at spawn time (ADR-0016 l.23, #1348)
   source?: "startup" | "resume" | "clear" | "compact"; // SessionStart
+  scratchpadDir?: string; // Claude Code host hook
   prompt?: string;         // UserPromptSubmit
   tool?: ToolCall;         // Pre/PostToolUse
   result?: ToolResultInfo; // PostToolUse

@@ -27,6 +27,7 @@ import { resolveProject } from "../project/resolve.ts";
 import { claudeDirOf, homeDirOf } from "../project/config-dir.ts";
 import { isInside } from "../project/contain.ts";
 import { metaGet, metaSet, metaTake } from "../store/db.ts";
+import { recordClaudeScratchpad } from "../store/claude-scratchpad.ts";
 import { betKeyOfLabel, clearLostBets, hasBet, isLostBet, markLostBet, noteBet } from "../store/lost-bet.ts";
 import { canonicalKey } from "../journal/append.ts";
 import { hasAgentRows, hasSessionRows, lastSessionSeq, readLastPrompt, readMaxSeq, readRecallRows, readSessionEvents, readStateRows } from "../journal/read.ts";
@@ -119,6 +120,13 @@ export async function handleHook(agent: AgentId, raw: unknown, env: NodeJS.Proce
   }
   let decision: Decision;
   const settle: Settle = {};
+  if (ev.agent === "claude-code" && (ev.event === "SessionStart" || ev.event === "UserPromptSubmit")) {
+    try {
+      recordClaudeScratchpad(project, ev.sessionId, ev.scratchpadDir);
+    } catch (err) {
+      report("scratchpad", err);
+    }
+  }
   try {
     fault(env, "policy");
     decision = await dispatch(ev, row, project, env, settle); // step 4

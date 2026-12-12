@@ -267,6 +267,10 @@ export function decode(raw: unknown): CanonicalHookEvent {
   const failure = typeof raw === "object" && raw !== null && !Array.isArray(raw) && (raw as Record<string, unknown>).hook_event_name === FAILURE_EVENT;
   const payload = failure ? { ...(raw as Record<string, unknown>), hook_event_name: "PostToolUse" } : raw;
   const ev = decodeClaudeShape(payload, "claude-code", TOOL_NAME_PREFIX, CLAUDE_SOURCES);
+  if (ev.event === "SessionStart" || ev.event === "UserPromptSubmit") {
+    const dir = (payload as Record<string, unknown>).scratchpad_dir;
+    if (typeof dir === "string" && dir !== "") ev.scratchpadDir = dir;
+  }
   // D-1408-CC-FAILURE-1: canonical PostToolUse with isError and the error text, as qwen and zcode (D-M3-A2-1). keep: the
   // host takes only additionalContext on this event, so the error reaches the model as the host made it.
   if (failure) {
